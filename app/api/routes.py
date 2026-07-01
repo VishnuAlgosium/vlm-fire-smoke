@@ -1,7 +1,11 @@
 import csv
+import os
 import time
+from typing import List, Optional
 
-from flask import Blueprint, jsonify, request
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.logger import logger
@@ -9,30 +13,46 @@ from app.services.vlm_service import detect_fire_smoke
 from app.streams.manager import StreamManager
 
 
-api = Blueprint("api", __name__)
+api = APIRouter()
 
 
-@api.route("/detect", methods=["POST"])
-def detect():
+# ---------- Request / Response Models ----------
 
+class DetectRequest(BaseModel):
+    frames: List[str]
+    client_id: Optional[str] = "unknown"
+
+
+class DetectResponse(BaseModel):
+    fire: bool
+    smoke: bool
+    duration_seconds: float
+    client_id: str
+
+
+class StreamStartRequest(BaseModel):
+    stream_id: str
+    rtsp_url: str
+
+
+class StreamStopRequest(BaseModel):
+    stream_id: str
+
+
+# ---------- Routes ----------
+
+@api.post("/detect", response_model=DetectResponse, tags=["Detection"])
+def detect(body: DetectRequest):
+    """
+    Detect fire and smoke from a list of base64 encoded JPEG frames.
+    """
     start = time.time()
 
-    data = request.get_json()
-
-    if not data or "frames" not in data:
-        return jsonify({"error": "Missing frames"}), 400
-
-    frames = data["frames"]
-
-    client_id = data.get("client_id", "unknown")
-
-    logger.info(
-        f"{len(frames)} frames received from {client_id}"
-    )
+    logger.info(f"{len(body.frames)} frames received from {body.client_id}")
 
     try:
 
-        result = detect_fire_smoke(frames)
+        result = detect_fire_smoke(body.frames)
 
         duration = round(time.time() - start, 3)
 
@@ -42,108 +62,133 @@ def detect():
             f"time={duration}s"
         )
 
-        return jsonify({
-            "fire": result["fire"],
-            "smoke": result["smoke"],
-            "duration_seconds": duration,
-            "client_id": client_id
-        })
+        return DetectResponse(
+            fire=result["fire"],
+            smoke=result["smoke"],
+            duration_seconds=duration,
+            client_id=body.client_id
+        )
 
     except Exception as e:
 
         logger.exception("Detection failed")
 
-        return jsonify({
-            "error": str(e)
-        }), 500
+        raise HTTPException(status_code=500, detail=str(e))
 
 
-@api.route("/health", methods=["GET"])
+@api.get("/health", tags=["General"])
 def health():
+    """
+    Health check — confirms the server is running.
+    """
+    return {"status": "ok"}
 
-    return jsonify({
-        "status": "ok"
-    })
 
-
-@api.route("/stats", methods=["GET"])
+@api.get("/stats", tags=["General"])
 def stats():
-
+    """
+    Returns the last 10 rows of GPU/CPU stats from tegrastats.
+    """
     try:
 
         with open(settings.LOG_FILE, "r") as f:
-
             rows = list(csv.DictReader(f))
 
-        return jsonify({
-            "stats": rows[-10:]
-        })
+        return {"stats": rows[-10:]}
 
     except Exception:
 
-        return jsonify({
-            "error": "No stats yet"
-        }), 404
+        raise HTTPException(status_code=404, detail="No stats yet")
 
 
-
-@api.route("/stream/start", methods=["POST"])
-def start_stream():
-
-    data = request.get_json()
-
-    stream_id = data.get("stream_id")
-    rtsp_url = data.get("rtsp_url")
-
-    if not stream_id or not rtsp_url:
-
-        return jsonify({
-            "error": "Missing stream_id or rtsp_url"
-        }), 400
-
-    success = StreamManager.start_stream(
-        stream_id,
-        rtsp_url
-    )
+@api.post("/stream/start", tags=["Streams"])
+def start_stream(body: StreamStartRequest):
+    """
+    Start an RTSP stream by providing a stream_id and rtsp_url.
+    """
+    success = StreamManager.start_stream(body.stream_id, body.rtsp_url)
 
     if not success:
+        raise HTTPException(status_code=400, detail="Stream already exists")
 
-        return jsonify({
-            "error": "Stream already exists"
-        }), 400
-
-    return jsonify({
+    return {
         "message": "Stream started",
-        "stream_id": stream_id
-    })
+        "stream_id": body.stream_id
+    }
 
 
-
-@api.route("/stream/stop", methods=["POST"])
-def stop_stream():
-
-    data = request.get_json()
-
-    stream_id = data.get("stream_id")
-
-    success = StreamManager.stop_stream(
-        stream_id
-    )
+@api.post("/stream/stop", tags=["Streams"])
+def stop_stream(body: StreamStopRequest):
+    """
+    Stop an active RTSP stream by stream_id.
+    """
+    success = StreamManager.stop_stream(body.stream_id)
 
     if not success:
+        raise HTTPException(status_code=404, detail="Invalid stream_id")
 
-        return jsonify({
-            "error": "Invalid stream_id"
-        }), 404
-
-    return jsonify({
-        "message": "Stream stopped"
-    })
+    return {"message": "Stream stopped"}
 
 
-@api.route("/stream/list", methods=["GET"])
+@api.get("/stream/list", tags=["Streams"])
 def list_streams():
+    """
+    List all currently active RTSP stream IDs.
+    """
+    return {"streams": StreamManager.get_streams()}
 
-    return jsonify({
-        "streams": StreamManager.get_streams()
-    })
+
+@api.get("/snapshots", tags=["Snapshots"])
+def list_snapshots(stream_id: Optional[str] = None):
+    """
+    List all saved fire/smoke snapshots.
+    Optionally filter by stream_id query param.
+    Example: /snapshots?stream_id=cam_1
+    """
+    try:
+
+        files = os.listdir(settings.SNAPSHOT_DIR)
+
+        files = [f for f in files if f.endswith(".jpg")]
+
+        if stream_id:
+            files = [f for f in files if f.startswith(stream_id)]
+
+        files.sort(reverse=True)
+
+        snapshots = [
+            {
+                "filename": f,
+                "stream_id": f.split("_")[0],
+                "timestamp": "_".join(f.replace(".jpg", "").split("_")[1:]),
+                "url": f"/snapshots/{f}"
+            }
+            for f in files
+        ]
+
+        return {
+            "total": len(snapshots),
+            "snapshots": snapshots
+        }
+
+    except Exception as e:
+
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@api.get("/snapshots/{filename}", tags=["Snapshots"])
+def get_snapshot(filename: str):
+    """
+    Download or display a specific snapshot by filename.
+    Example: /snapshots/cam_1_20260701_110515.jpg
+    """
+    path = os.path.join(settings.SNAPSHOT_DIR, filename)
+
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+
+    return FileResponse(
+        path=path,
+        media_type="image/jpeg",
+        filename=filename
+    )

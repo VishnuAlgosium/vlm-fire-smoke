@@ -2,6 +2,7 @@ import cv2
 import time
 import base64
 import threading
+import os
 
 from app.core.logger import logger
 from app.core.config import settings
@@ -149,6 +150,7 @@ class RTSPStreamHandler:
             try:
 
                 frames_b64 = []
+                raw_frames = []
 
                 for _ in range(settings.RTSP_BATCH_SIZE):
 
@@ -158,6 +160,9 @@ class RTSPStreamHandler:
                             continue
 
                         frame = self.latest_frame.copy()
+
+
+                    raw_frames.append(frame)
 
                     frames_b64.append(
                         self.frame_to_base64(frame)
@@ -234,7 +239,7 @@ class RTSPStreamHandler:
 
                         self.alert_active = True
 
-                        self.send_alert(result)
+                        self.send_alert(result, raw_frames[-1])
 
                         logger.warning(
                             f"🚨 ALERT TRIGGERED "
@@ -294,7 +299,7 @@ class RTSPStreamHandler:
     # ALERT
     # ---------------------------------------------------------
 
-    def send_alert(self, result):
+    def send_alert(self, result, frame=None):
 
         logger.warning(
             f"🚨 ALERT [{self.stream_id}] "
@@ -302,7 +307,22 @@ class RTSPStreamHandler:
             f"smoke={result['smoke']}"
         )
 
-        # Kafka / webhook / DB insert here
+        if frame is not None:
+
+            os.makedirs(settings.SNAPSHOT_DIR, exist_ok=True)
+
+            filename = (
+                f"{self.stream_id}_"
+                f"{time.strftime('%Y%m%d_%H%M%S')}.jpg"
+            )
+
+            path = os.path.join(settings.SNAPSHOT_DIR, filename)
+
+            cv2.imwrite(path, frame)
+
+            logger.info(f"Snapshot saved: {path}")
+
+            # Kafka / webhook / DB insert here
 
 
     def resolve_alert(self):

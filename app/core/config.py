@@ -8,6 +8,8 @@ class Settings:
     MODEL = os.getenv("MODEL")
     LOG_FILE = os.getenv("LOG_FILE")
 
+    SNAPSHOT_DIR = os.getenv("SNAPSHOT_DIR", "app/snapshots")
+
     MAX_IMAGE_SIZE = int(os.getenv("MAX_IMAGE_SIZE", 512))
     JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", 75))
 

@@ -1,4 +1,9 @@
 import csv
+import cv2
+
+import base64
+import tempfile
+from fastapi import UploadFile, File, Form
 import os
 import time
 from typing import List, Optional
@@ -192,3 +197,112 @@ def get_snapshot(filename: str):
         media_type="image/jpeg",
         filename=filename
     )
+
+
+@api.post("/video/analyze", tags=["Video"])
+async def analyze_video(
+    stream_id: str = Form(...),
+    video: UploadFile = File(...)
+):
+    """
+    Analyze a video file for fire and smoke.
+    Accepts a video file + stream_id.
+    Returns fire/smoke result with snapshot URLs if detected.
+    """
+    # Save uploaded video to a temp file
+    suffix = os.path.splitext(video.filename)[-1] or ".mp4"
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(await video.read())
+        tmp_path = tmp.name
+
+    try:
+
+        cap = cv2.VideoCapture(tmp_path)
+
+        if not cap.isOpened():
+            raise HTTPException(status_code=400, detail="Could not open video file")
+
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 1
+
+        # Sample 1 frame every second
+        sample_interval = max(1, int(fps))
+
+        fire_detected = False
+        smoke_detected = False
+        fire_snapshot_url = None
+        smoke_snapshot_url = None
+
+        frame_idx = 0
+
+        logger.info(f"[{stream_id}] Video analysis started — {total_frames} frames @ {fps}fps")
+
+        while True:
+
+            ret, frame = cap.read()
+
+            if not ret:
+                break
+
+            # Only process every N frames
+            if frame_idx % sample_interval != 0:
+                frame_idx += 1
+                continue
+
+            # Encode frame to base64
+            _, buffer = cv2.imencode(".jpg", frame)
+            b64 = base64.b64encode(buffer).decode("utf-8")
+
+            try:
+                result = detect_fire_smoke([b64])
+            except Exception as e:
+                logger.warning(f"[{stream_id}] Frame {frame_idx} inference failed: {e}")
+                frame_idx += 1
+                continue
+
+            os.makedirs(settings.SNAPSHOT_DIR, exist_ok=True)
+
+            # Save fire snapshot (first occurrence only)
+            if result["fire"] and not fire_detected:
+                fire_detected = True
+                filename = f"{stream_id}_fire_{time.strftime('%Y%m%d_%H%M%S')}.jpg"
+                path = os.path.join(settings.SNAPSHOT_DIR, filename)
+                cv2.imwrite(path, frame)
+                fire_snapshot_url = f"/snapshots/{filename}"
+                logger.info(f"[{stream_id}] Fire snapshot saved: {path}")
+
+            # Save smoke snapshot (first occurrence only)
+            if result["smoke"] and not smoke_detected:
+                smoke_detected = True
+                filename = f"{stream_id}_smoke_{time.strftime('%Y%m%d_%H%M%S')}.jpg"
+                path = os.path.join(settings.SNAPSHOT_DIR, filename)
+                cv2.imwrite(path, frame)
+                smoke_snapshot_url = f"/snapshots/{filename}"
+                logger.info(f"[{stream_id}] Smoke snapshot saved: {path}")
+
+            # Stop early if both detected
+            if fire_detected and smoke_detected:
+                logger.info(f"[{stream_id}] Both detected — stopping early")
+                break
+
+            frame_idx += 1
+
+        cap.release()
+
+        logger.info(
+            f"[{stream_id}] Video analysis done — "
+            f"fire={fire_detected} smoke={smoke_detected}"
+        )
+
+        return {
+            "stream_id": stream_id,
+            "fire": fire_detected,
+            "smoke": smoke_detected,
+            "fire_snapshot_url": fire_snapshot_url,
+            "smoke_snapshot_url": smoke_snapshot_url,
+            "frames_analyzed": frame_idx // sample_interval
+        }
+
+    finally:
+        os.unlink(tmp_path)  # clean up temp file

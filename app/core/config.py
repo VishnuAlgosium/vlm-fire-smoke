@@ -15,6 +15,8 @@ class Settings:
 
     HOST = os.getenv("HOST", "0.0.0.0")
     PORT = int(os.getenv("PORT", 5000))
+    LOG_FILE = os.getenv("LOG_FILE","app/logs") 
+
 
 
     RTSP_SAMPLE_FPS = int(os.getenv("RTSP_SAMPLE_FPS", 1))

@@ -108,3 +108,5 @@ gunicorn.pid
 # Torch Compile Cache
 # -----------------------------------
 torch_compile_debug/
+
+fire_env/
